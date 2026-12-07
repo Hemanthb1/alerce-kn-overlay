@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+alerce_cache/
+kn_overlay.pdf
+kn_overlay_summary.csv
+*_verdicts.csv
+.DS_Store
