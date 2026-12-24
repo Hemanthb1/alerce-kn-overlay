@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALeRCE AT2017gfo kilonova overlay
 // @namespace    https://alerce.online/
-// @version      1.0
+// @version      1.3
 // @description  Overlay a fitted AT2017gfo (GW170817) g/r template on ALeRCE ZTF light curves, with a vetting queue
 // @match        https://alerce.online/*
 // @match        https://www.alerce.online/*
@@ -28,6 +28,10 @@
   for (const b of ['g', 'r']) TMPL[b] = { t: T, M: APP[b].map((m) => m - MU_GFO - EXT[b]) };
 
   const SYS_ERR = 0.10;     // mag, added in quadrature
+  const K = 0.4 * Math.LN10;          // 0.921: d(flux)/flux per mag
+  const SYS_FRAC = K * SYS_ERR;       // same systematic, as a fraction of flux
+  const ZP_UJY = 23.9;                // AB mag of 1 uJy (old ALeRCE viewer)
+  const ZP_NJY = 31.4;                // AB mag of 1 nJy (new ALeRCE viewer)
   const FIT_WINDOW = 10;    // days after anchor used in the fit
   const LATE_CUT = 15;      // detections beyond anchor + this are suspicious for a KN
   const COLORS = { g: '#56E03A', r: '#D42F4B' };   // ALeRCE's own band colours
@@ -50,81 +54,169 @@
     return dets.filter((d) => d.mjd >= anchor - 1e-6 && d.mjd <= anchor + FIT_WINDOW);
   }
 
-  function stats(dets, nondets, anchor, t0, mu) {
+  // Model flux for a given offset mu, in the plot's flux unit (zp = AB mag of 1 unit).
+  const fmodel = (band, phase, mu, zp = ZP_UJY) => Math.pow(10, -0.4 * (model(band, phase) + mu - zp));
+
+  // dets: {mjd, band, y, err}. flux = false: y is a magnitude, err a mag error.
+  // flux = zero point (number): y is a signed flux and err a flux error in that unit.
+  function stats(dets, nondets, anchor, t0, mu, flux = false) {
     const win = fitWindow(dets, anchor);
     let chi2 = 0;
     for (const d of win) {
-      const r = d.mag - (model(d.band, d.mjd - t0) + mu);
-      chi2 += r * r / (d.err * d.err + SYS_ERR * SYS_ERR);
+      const ph = d.mjd - t0;
+      if (flux) {
+        const m = ph > 0 ? fmodel(d.band, ph, mu, flux) : 0;     // no light before the merger
+        const r = d.y - m;
+        chi2 += r * r / (d.err * d.err + (SYS_FRAC * m) ** 2);
+      } else {
+        const r = d.y - (model(d.band, ph) + mu);
+        chi2 += r * r / (d.err * d.err + SYS_ERR * SYS_ERR);
+      }
     }
     const dof = Math.max(win.length - 2, 1);
     const nOutside = dets.filter((d) => d.mjd < t0 || d.mjd > anchor + LATE_CUT).length;
-    const nViol = nondets.filter((n) => {
+    const nViol = flux ? 0 : nondets.filter((n) => {
       const ph = n.mjd - t0;
       return ph > 0 && ph <= T[T.length - 1] && model(n.band, ph) + mu < n.lim - 0.3;
     }).length;
     return {
       status: win.length >= 2 ? 'ok' : 'too few points in window',
-      anchor, t0, mu, chi2, chi2red: chi2 / dof, nFit: win.length,
+      flux, anchor, t0, mu, chi2, chi2red: chi2 / dof, nFit: win.length,
       nOutside, nViol, Dmpc: Math.pow(10, (mu + 5) / 5) / 1e6,
     };
   }
 
-  function autoFit(dets, nondets, anchor) {
+  function autoFit(dets, nondets, anchor, flux = false) {
     const win = fitWindow(dets, anchor);
     if (win.length < 2) {
-      const t0 = anchor - 1, mu = win.length ? win[0].mag - model(win[0].band, 1) : 36;
-      return stats(dets, nondets, anchor, t0, mu);
+      let mu = 36;
+      if (win.length) {
+        const m = flux ? (win[0].y > 0 ? flux - 2.5 * Math.log10(win[0].y) : null) : win[0].y;
+        if (m !== null) mu = m - model(win[0].band, 1);
+      }
+      return stats(dets, nondets, anchor, anchor - 1, mu, flux);
     }
     let best = null;
     for (let dt = 0.5; dt <= 7.0001; dt += 0.05) {
       const t0 = anchor - dt;
-      let sw = 0, swr = 0;
-      const rs = [], ws = [];
-      for (const d of win) {
-        const r = d.mag - model(d.band, d.mjd - t0);
-        const w = 1 / (d.err * d.err + SYS_ERR * SYS_ERR);
-        rs.push(r); ws.push(w); sw += w; swr += w * r;
+      let mu;
+      if (flux) {
+        // Flux is linear in the scale s = 10^(-0.4 mu): weighted least squares.
+        let num = 0, den = 0;
+        for (const d of win) {
+          const ph = d.mjd - t0;
+          const tf = ph > 0 ? fmodel(d.band, ph, 0, flux) : 0;
+          const w = 1 / (d.err * d.err + (SYS_FRAC * d.y) ** 2);
+          num += w * d.y * tf; den += w * tf * tf;
+        }
+        if (!(den > 0) || !(num > 0)) continue;            // template can't be negative
+        mu = -2.5 * Math.log10(num / den);
+      } else {
+        let sw = 0, swr = 0;
+        for (const d of win) {
+          const w = 1 / (d.err * d.err + SYS_ERR * SYS_ERR);
+          sw += w; swr += w * (d.y - model(d.band, d.mjd - t0));
+        }
+        mu = swr / sw;
       }
-      const mu = swr / sw;
-      let chi2 = 0;
-      rs.forEach((r, i) => { chi2 += ws[i] * (r - mu) ** 2; });
-      if (!best || chi2 < best.chi2) best = { chi2, t0, mu };
+      const f = stats(dets, nondets, anchor, t0, mu, flux);
+      if (!best || f.chi2 < best.chi2) best = f;
     }
-    return stats(dets, nondets, anchor, best.t0, best.mu);
+    return best || stats(dets, nondets, anchor, anchor - 1, 36, flux);
   }
 
   // Export the maths for offline testing (no effect in the browser).
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { autoFit, stats, model, TMPL };
+    module.exports = { autoFit, stats, model, fmodel, TMPL };
     return;
   }
 
   // ---------------------------------------------------------------------------
   // Reading from / drawing on ALeRCE's ECharts plot
   // ---------------------------------------------------------------------------
-  function getChart() {
-    const el = document.getElementById('lc-main');
-    if (!el || !window.echarts || !window.echarts.getInstanceByDom) return null;
-    return window.echarts.getInstanceByDom(el) || null;
+  // ALeRCE has two light-curve viewers:
+  //  - new (multisurvey, current alerce.online): chart in #chart, Mag/Flux and
+  //    Diff/Total switches in #config-form, series "det ZTF: g", "lim. mag ZTF: g",
+  //    points [mjd, y, measId, objId, field, err, sign], flux in nJy.
+  //  - old (ZTF explorer): chart in #lc-main, radio buttons, series "g",
+  //    "g non-detections", points [mjd, y, candid, err, isdiffpos], flux in uJy.
+  function findViewer() {
+    if (!window.echarts || !window.echarts.getInstanceByDom) return null;
+    for (const [id, kind] of [['chart', 'new'], ['lc-main', 'old']]) {
+      const el = document.getElementById(id);
+      const chart = el && window.echarts.getInstanceByDom(el);
+      if (chart) return { chart, kind };
+    }
+    return null;
   }
 
-  function readData(chart, isDiff = true) {
+  // Zero point of the flux unit, read from the y-axis label ("Flux [uJy]",
+  // "Flux [µJy]", "Flux [nJy]", "Flux [mJy]"). Falls back to the viewer's default.
+  function fluxZP(chart, fallback) {
+    let name = '';
+    try { name = String((chart.getOption().yAxis || [])[0]?.name || ''); } catch (e) { /* ignore */ }
+    if (/nJy/i.test(name)) return ZP_NJY;
+    if (/(u|µ|μ|micro)\s*Jy/i.test(name)) return ZP_UJY;
+    if (/mJy/.test(name)) return 16.4;
+    return fallback;
+  }
+
+  // Current plot mode as {ok, msg, isDiff, flux (false | zero point), key}.
+  function readMode(kind, chart) {
+    if (kind === 'new') {
+      const form = document.getElementById('config-form');
+      const on = (n) => !!(form && form.querySelector(`[name="${n}"]`)?.checked);
+      if (on('fold')) return { ok: false, msg: 'Overlay is off while the light curve is folded.' };
+      if (on('offset_bands')) return { ok: false, msg: 'Turn the band Offset off to use the overlay.' };
+      const isDiff = !on('total'), isFlux = on('flux');
+      const zp = isFlux ? fluxZP(chart, ZP_NJY) : false;
+      return { ok: true, isDiff, flux: zp, key: (isDiff ? 'D' : 'T') + (isFlux ? 'F' + zp : 'M') };
+    }
+    const diff = document.getElementById('radio-difference');
+    const folded = document.getElementById('radio-folded');
+    const fl = document.getElementById('lc-check-flux');
+    if (folded && folded.checked) return { ok: false, msg: 'Overlay is off in the Folded view.' };
+    const isDiff = !diff || diff.checked, isFlux = !!(fl && fl.checked);
+    const zp = isFlux ? fluxZP(chart, ZP_UJY) : false;
+    return { ok: true, isDiff, flux: zp, key: (isDiff ? 'D' : 'T') + (isFlux ? 'F' + zp : 'M') };
+  }
+
+  function readData(chart, kind, mode) {
     const dets = [], nondets = [];
+    const flux = mode.flux, isDiff = mode.isDiff;
     for (const s of chart.getOption().series || []) {
+      if (s.error_bar || s.type !== 'scatter') continue;
       const name = s.name || '';
+      let band = null, survey = 'ztf', isND = false;
+      let m;
+      if (kind === 'new') {
+        if ((m = name.match(/^det (ZTF|LSST): ([gr])$/))) { survey = m[1].toLowerCase(); band = m[2]; }
+        else if ((m = name.match(/^lim\. mag ZTF: ([gr])$/))) { band = m[1]; isND = true; }
+      } else {
+        if (name === 'g' || name === 'r') band = name;
+        else if (name === 'g non-detections' || name === 'r non-detections') { band = name[0]; isND = true; }
+      }
+      if (!band) continue;
       const pts = (s.data || []).map((p) => (Array.isArray(p) ? p : p && p.value)).filter(Boolean);
-      if (s.type === 'scatter' && (name === 'g' || name === 'r')) {
-        for (const v of pts) {
-          if (isDiff && (v[4] === -1 || v[4] === 'f')) continue;   // negative subtractions (difference view only)
-          dets.push({ mjd: +v[0], mag: +v[1], err: +v[3] || 0.1, band: name });
+      for (const v of pts) {
+        const mjd = +v[0], y = +v[1];
+        if (!isFinite(mjd) || !isFinite(y)) continue;
+        if (isND) { if (!flux) nondets.push({ mjd, lim: y, band }); continue; }
+        const rawErr = Math.abs(+(kind === 'new' ? v[5] : v[3]));
+        const negative = kind === 'new' ? v[6] === '-' : (v[4] === -1 || v[4] === 'f');
+        if (flux) {
+          // ZTF flux errors are plotted as e_mag*|F|: scale by 0.4 ln10 to get sigma_F.
+          // LSST flux errors are already in flux.
+          const e = survey === 'ztf' ? rawErr * K : rawErr;
+          dets.push({ mjd, y, err: e > 0 ? e : Math.abs(y) * SYS_FRAC, band, survey });
+        } else {
+          if (isDiff && negative) continue;      // negative subtractions have no meaningful magnitude
+          dets.push({ mjd, y, err: rawErr || 0.1, band, survey });
         }
-      } else if (s.type === 'scatter' && (name === 'g non-detections' || name === 'r non-detections')) {
-        for (const v of pts) nondets.push({ mjd: +v[0], lim: +v[1], band: name[0] });
       }
     }
     dets.sort((a, b) => a.mjd - b.mjd);
-    return { dets, nondets };
+    return { dets, nondets, flux };
   }
 
   const hasOverlay = (chart) => (chart.getOption().series || []).some((s) => s.id === 'kn_g');
@@ -133,8 +225,12 @@
     const series = ['g', 'r'].map((b) => {
       const data = [];
       for (let ph = 0.5; ph <= T[T.length - 1] + 1e-9; ph += 0.05) {
-        const m = model(b, ph) + fit.mu;
-        if (m <= magMax) data.push([fit.t0 + ph, m]);
+        if (fit.flux) {
+          data.push([fit.t0 + ph, fmodel(b, ph, fit.mu, fit.flux)]);
+        } else {
+          const m = model(b, ph) + fit.mu;
+          if (m <= magMax) data.push([fit.t0 + ph, m]);
+        }
       }
       const s = {
         id: 'kn_' + b, name: 'AT2017gfo ' + b, type: 'line', data,
@@ -305,15 +401,15 @@
     document.getElementById('kn-dt-val').textContent = dt.toFixed(2) + ' d';
     document.getElementById('kn-mu-val').textContent = f.mu.toFixed(2) + `  (D_eff ≈ ${f.Dmpc.toFixed(0)} Mpc)`;
     s.textContent =
-      `${st.manual ? 'Manual' : 'Best fit'}: χ²/dof = ${f.chi2red.toFixed(2)} (${f.nFit} pts in ${FIT_WINDOW} d)\n` +
+      `${f.flux ? `[flux, ${({31.4: 'nJy', 23.9: 'µJy', 16.4: 'mJy'})[f.flux] || 'ZP ' + f.flux}] ` : ''}${st.manual ? 'Manual' : 'Best fit'}: χ²/dof = ${f.chi2red.toFixed(2)} (${f.nFit} pts in ${FIT_WINDOW} d)\n` +
       `Detections outside KN window: ${f.nOutside}\n` +
-      `Non-detections that contradict template: ${f.nViol}` +
+      (f.flux ? 'Non-detections: not plotted in flux view' : `Non-detections that contradict template: ${f.nViol}`) +
       (f.status !== 'ok' ? `\n⚠ ${f.status}` : '');
   }
 
   function magMax() {
     const { dets, nondets } = st.data;
-    const all = dets.map((d) => d.mag).concat(nondets.map((n) => n.lim));
+    const all = dets.map((d) => d.y).concat(nondets.map((n) => n.lim));
     return Math.min(Math.max(...all, 20) + 0.3, 23.5);
   }
 
@@ -326,7 +422,7 @@
     if (!st.data || !st.data.dets.length) return;
     if (st.anchor == null) st.anchor = st.data.dets[0].mjd;
     st.manual = false;
-    st.fit = autoFit(st.data.dets, st.data.nondets, st.anchor);
+    st.fit = autoFit(st.data.dets, st.data.nondets, st.anchor, st.data.flux);
     redraw();
   }
 
@@ -337,7 +433,7 @@
     const dt = +document.getElementById('kn-dt').value;
     const mu = +document.getElementById('kn-mu').value;
     st.manual = true;
-    st.fit = stats(st.data.dets, st.data.nondets, st.anchor, st.anchor - dt, mu);
+    st.fit = stats(st.data.dets, st.data.nondets, st.anchor, st.anchor - dt, mu, st.data.flux);
     redraw();
   }
 
@@ -371,8 +467,9 @@
       renderQueue();
     }
 
-    const chart = getChart();
-    if (!chart) return;
+    const viewer = findViewer();
+    if (!viewer) return;
+    const chart = viewer.chart;
     st.chart = chart;
     if (!hooked.has(chart)) {
       hooked.add(chart);
@@ -382,25 +479,28 @@
       });
     }
 
-    const diff = document.getElementById('radio-difference');
-    const folded = document.getElementById('radio-folded');
-    const flux = document.getElementById('lc-check-flux');
-    const ok = !(folded && folded.checked) && !(flux && flux.checked);
-    if (!ok) {
+    const mode = readMode(viewer.kind, chart);
+    if (!mode.ok) {
       clearOverlay(chart);
-      document.getElementById('kn-status').textContent =
-        'Overlay works on the Difference or Apparent Magnitude views (not Folded, flux toggle off).';
+      st.sig = '';
+      document.getElementById('kn-status').textContent = mode.msg;
       return;
     }
 
-    const isDiff = !diff || diff.checked;
-    const data = readData(chart, isDiff);
-    if (!data.dets.length) return;
-    const sig = (isDiff ? 'D' : 'A') + ':' + data.dets.length + ':' + data.nondets.length + ':' + data.dets[0].mjd;
+    const data = readData(chart, viewer.kind, mode);
+    if (!data.dets.length) {
+      document.getElementById('kn-status').textContent = 'No ZTF/LSST g or r detections shown on the plot.';
+      return;
+    }
+    const sig = viewer.kind + mode.key + ':' + data.dets.length + ':' + data.nondets.length + ':' + data.dets[0].mjd;
     if (sig !== st.sig) {
       st.sig = sig;
       st.data = data;
       if (!st.manual || !st.fit) refit();
+      else {   // keep the manual t0/mu, recompute in the new units
+        st.fit = stats(data.dets, data.nondets, st.anchor, st.fit.t0, st.fit.mu, data.flux);
+        redraw();
+      }
       return;
     }
     if (st.visible && st.fit && !hasOverlay(chart)) redraw();
