@@ -69,14 +69,32 @@ Verdicts are kept in this browser's local storage only. Clearing site data delet
 
 ## 3. Plot modes
 
-| ALeRCE view | Overlay | Notes |
+ALeRCE has two light-curve viewers, and the script works with both.
+
+**Current alerce.online viewer.** Use the switches under the plot:
+
+| Switches | Overlay | Notes |
 |---|---|---|
+| **Mag** + **Diff** | ✅ | Recommended. The plotted brightness is the transient alone, so it compares directly to the template. Negative subtractions are excluded. ZTF upper limits are checked. |
+| **Flux** + **Diff** | ✅ | Template drawn in the plot's own flux unit (µJy or nJy), read from the y-axis label. The fit is done in flux, so faint and negative points count properly. |
+| **Mag** or **Flux** + **Total** | ✅ | Includes the host or reference source (see §5): the decline levels off, χ² gets worse and `D_eff` comes out too close. Use it to look, not to decide. |
+| **Fold** on | ❌ | Phase axis; not meaningful for a transient. |
+| **Offset** on | ❌ | Shifts the bands, so turn it off to use the overlay. |
+
+ZTF and LSST **g** and **r** detections are both fitted. Forced photometry and ZTF DR points are not used.
+
+**Older ZTF-explorer viewer.** Use the radio buttons and the *Toggle Flux* checkbox: Difference Magnitude and Apparent Magnitude (with or without Toggle Flux) all work, and Folded doesn't. Flux there is in µJy. In both viewers the unit is read from the y-axis label, and the panel shows which one it used, e.g. `[flux, µJy]`.
+
+Switching any of these triggers a fresh fit. A manual fit (from the sliders) keeps its t₀ and μ and is redrawn in the new units. Upper limits are only shown in magnitude difference views, so the non-detection check only runs there.
+
+---|---|---|
 | **Difference Magnitude** | ✅ | Recommended. The plotted flux is the transient alone, so it compares directly to the template. Negative subtractions (`isdiffpos = −1`) are excluded. |
 | **Apparent Magnitude** | ✅ | Includes the reference source's light (see §5). The decline levels off at the host brightness, χ² gets worse, and `D_eff` comes out too close. Upper limits aren't plotted, so the non-detection count is always 0. Use this view to look, not to decide. |
+| **Difference Flux** (Flux toggle on) | ✅ | Template drawn in µJy. The fit is done in flux, so faint and negative points count properly. |
+| **Total Flux** (Apparent + Flux toggle) | ✅ | Same caveats as Apparent Magnitude. |
 | **Folded** | ❌ | Phase axis; not meaningful for a transient. |
-| **Flux toggle on** | ❌ | The template is in magnitudes. |
 
-Switching view triggers a fresh fit.
+Switching view or toggling Flux triggers a fresh fit. A manual fit (from the sliders) keeps its t₀ and μ and is redrawn in the new units. ALeRCE doesn't plot upper limits in flux views, so the non-detection check only runs in Difference Magnitude.
 
 ---
 
@@ -105,6 +123,23 @@ $$w_i = \frac{1}{\sigma_i^2 + \sigma_{\rm sys}^2},\qquad \sigma_{\rm sys}=0.10\ 
 - **Best fit:** the (t₀, μ) with the lowest χ². The reported χ²/dof uses N − 2 degrees of freedom.
 - **Fewer than 2 points in the window:** no fit is done. The template is placed 1 day before the anchor and lined up with the single point, and the panel shows a warning.
 
+### Flux mode
+ALeRCE plots flux as
+
+$$F = 10^{-0.4\,(m - {\rm ZP})},\qquad {\rm ZP} = 23.9\ (\mu{\rm Jy})\ \ {\rm or}\ \ 31.4\ ({\rm nJy}),$$
+
+with the unit taken from the y-axis label (`Flux [uJy]` → 23.9, `Flux [nJy]` → 31.4). If the label has no unit, the script assumes nJy in the current viewer and µJy in the older one,
+
+and in difference flux the sign comes from `isdiffpos` (ZTF) or the sign of `psfFlux` (LSST). The template is converted the same way:
+
+$$F_{\rm model}(t,\lambda) = s\,10^{-0.4\,(M_\lambda(t-t_0) - {\rm ZP})},\qquad s = 10^{-0.4\,\mu}$$
+
+The model is zero before t₀. Because flux is linear in *s*, the best *s* at each t₀ on the grid is solved directly by weighted least squares, and μ = −2.5 log₁₀ *s*. Grid values where *s* ≤ 0 are skipped.
+
+- **Errors:** ALeRCE plots ZTF flux errors as σ_m·|F|. The script multiplies these by 0.4 ln 10 ≈ 0.921 to get the correct σ_F = 0.921 σ_m F. LSST flux errors (`psfFluxErr`) are already correct and are used as they are.
+- **Systematic:** the 0.10 mag systematic becomes a fractional flux error of 0.092 × model flux, added in quadrature.
+- **What's fitted:** all detections in the window, including negative and low signal-to-noise ones. This makes flux mode the most rigorous of the views; magnitude mode has to drop negative subtractions.
+
 ### Derived quantities
 
 $$D_{\rm eff} = 10^{(\mu+5)/5}\ {\rm pc}$$
@@ -115,7 +150,7 @@ This is the distance at which an AT2017gfo-like event would look this bright. Co
 
 | Constant | Default | Meaning |
 |---|---|---|
-| `SYS_ERR` | 0.10 mag | Systematic error added in quadrature |
+| `SYS_ERR` | 0.10 mag | Systematic error added in quadrature (×0.921 as a flux fraction in flux mode) |
 | `FIT_WINDOW` | 10 d | Days after the anchor used in the fit |
 | `LATE_CUT` | 15 d | Detections after this count as "outside KN window" |
 | `COLORS` | `#56E03A`, `#D42F4B` | ALeRCE g and r colours |
@@ -138,18 +173,27 @@ ALeRCE only calculates it when there is a point source in the reference image cl
 
 ## 6. How it hooks into ALeRCE
 
-- ALeRCE's light curve is an **ECharts 5.4** chart inside `#lc-main`, loaded by HTMX from the ALeRCE light-curve service. The script finds it with `echarts.getInstanceByDom()`.
-- **Reading data:** the script takes the scatter series named `g` and `r` (each point is `[mjd, mag, candid, e_mag, isdiffpos]`), plus `g non-detections` and `r non-detections` (`[mjd, diffmaglim]`).
-- **Drawing:** it adds two line series with ids `kn_g` and `kn_r` through `setOption`, which merges them into the existing chart.
-- **Re-applying:** ALeRCE redraws the chart from scratch when you change view, which removes the overlay. The script checks every 0.7 s and re-adds it, and re-fits when the data changes.
-- **Mode detection:** it reads the `#radio-difference` and `#radio-folded` buttons and the `#lc-check-flux` checkbox.
+The light curve is an **ECharts** chart loaded by HTMX from ALeRCE's light-curve service. The script finds it with `echarts.getInstanceByDom()` and adds two line series (ids `kn_g`, `kn_r`) with `setOption`.
 
-If ALeRCE renames these elements or series, the script stops finding the plot. Those are the places to update.
+| | Current viewer (`multisurveys-apis`) | Older viewer (`lightcurve`) |
+|---|---|---|
+| Chart element | `#chart` | `#lc-main` |
+| Mode controls | `#config-form` checkboxes `flux`, `total`, `fold`, `offset_bands` | `#radio-difference`, `#radio-folded`, `#lc-check-flux` |
+| Detection series | `det ZTF: g`, `det LSST: r`, … (error-bar copies with `error_bar: true` are skipped) | `g`, `r` |
+| Upper-limit series | `lim. mag ZTF: g` | `g non-detections` |
+| Point format | `[mjd, y, measId, objId, field, err, sign]` | `[mjd, y, candid, err, isdiffpos]` |
+| Flux unit | Read from the y-axis label; defaults to nJy | Read from the y-axis label; defaults to µJy |
+
+ALeRCE redraws the chart from scratch on every change, which removes the overlay. The script checks every 0.7 s and re-adds it, and re-fits when the data or mode changes.
+
+If ALeRCE renames these elements or series, the script stops finding the plot (the panel stays on "Waiting for light curve…"). This table lists the places to update.
 
 ### Testing done
 - The fit was checked on a synthetic kilonova at μ = 36 with the merger 1.2 days before first detection. It recovered dt = 1.20 d and μ = 35.99 with χ²/dof ≈ 0.02.
 - A synthetic slow supernova gave χ²/dof ≈ 149 with 12 detections outside the window.
+- **Flux mode:** a synthetic kilonova at μ = 36.5 with ALeRCE-style flux errors and a negative point recovered μ = 36.47 and dt = 1.20 d, with χ²/dof ≈ 0.3. The supernova gave χ²/dof ≈ 264.
 - Adding, updating and clearing the overlay series was checked against ECharts 5.4.3 in Node.
+- **Current viewer:** an end-to-end test in a simulated page (jsdom + ECharts) with the current viewer's chart, series, error-bar copies and switches. Mag and Flux both recovered μ = 36.50. The overlay hid when folded and came back after the site redrew the chart.
 - **Not tested live on alerce.online.**
 
 ---
